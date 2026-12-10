@@ -1,21 +1,28 @@
 
+import hashlib
 import json
+import logging
 import smtplib
 from django.core.mail import send_mail
 from django.conf import settings
-from django.core.signing import TimestampSigner
+from django.core.signing import BadSignature, TimestampSigner
+from django.utils.html import escape
 
 from django.contrib.auth.models import User
-from app.models import Event, Institute, Profile,TransactionTable
-from petri_ca import settings
-from rest_framework.response import Response 
+from app.models import Event, Institute, Profile, TransactionTable
+from rest_framework.response import Response
 from rest_framework_simplejwt.serializers import TokenRefreshSerializer
 from custom.authorizor import PetrichorJWTAuthentication
 
+logger = logging.getLogger(__name__)
 
 Refreshserializer = TokenRefreshSerializer()
 PetrichorAuthenticator = PetrichorJWTAuthentication()
-PetrichroSigner = TimestampSigner(key=settings.FORGET_KEY,salt=settings.FORGET_SALT_KEY)
+PetrichroSigner = TimestampSigner(key=settings.FORGET_KEY, salt=settings.FORGET_SALT_KEY)
+VerifySigner = TimestampSigner(
+    key=settings.FORGET_KEY,
+    salt=f"{settings.FORGET_SALT_KEY or 'petrichor'}-verify",
+)
 
 AUTH_EXEMPT = ['/admin/','/internal/','/api/register/','/api/login/','/api/forget-password/','/api/change-password']
 CLOSED_REGISTRATIONS = ['TP06', 'TP07', "TP04", "CP16", "CP06", "CP09", "CP05", "CP14", "TP10", "TP08"]
@@ -62,20 +69,40 @@ def r200(msg: str) -> Response:
         'message': msg
     },200)
 
+def is_iitpkd_email(email: str) -> bool:
+    if not isinstance(email, str) or "@" not in email:
+        return False
+    domain = email.strip().lower().rsplit("@", 1)[1]
+    return domain == "iitpkd.ac.in" or domain.endswith(".iitpkd.ac.in")
+
+def _sanitize_error_data(data):
+    sensitive_substrings = ("password", "pwd", "secret", "token", "auth", "key")
+    if isinstance(data, dict):
+        sanitized = {}
+        for k, v in data.items():
+            key_str = str(k).lower()
+            if any(s in key_str for s in sensitive_substrings):
+                sanitized[k] = "[REDACTED]"
+            else:
+                sanitized[k] = _sanitize_error_data(v)
+        return sanitized
+    if isinstance(data, list):
+        return [_sanitize_error_data(item) for item in data]
+    return data
+
 def send_error_mail(name, data, e):
     '''
         Sends a mail to website developers
     '''
-    if "password" in data.keys():
-        data["password"]=""
+    safe_data = _sanitize_error_data(data)
     try:
       send_mail(f'Website Error in: {name}',
-                  message= f'Exception: {e}\nData: {json.dumps(data)}',
+                  message= f'Exception: {e}\nData: {json.dumps(safe_data, default=str)}',
                   recipient_list=['112201024@smail.iitpkd.ac.in','112201020@smail.iitpkd.ac.in', '112301031@smail.iitpkd.ac.in'],
                   from_email=settings.EMAIL_HOST_USER)
       return ""
-    except Exception as e:
-        return f"unable to send email {e}"
+    except Exception as err:
+        return f"unable to send email {err}"
 
 def get_profile_data(user_profile:Profile):
     '''
@@ -99,20 +126,25 @@ def get_profile_events(user:User):
         returns the eventIds of events in which this user has registered
         NOTE- Any None handled error raised by this functions is/must be handled by the caller function.
     '''
+    if not hasattr(user, 'userregistrations'):
+        return []
     events = []
     user_registration = user.userregistrations # type:ignore
-    # print(user_registration)
     trIds=TransactionTable.deserialize_emails(user_registration.transactionIds)
-    # print(trIds)
     for trId in trIds:
-        transaction = TransactionTable.objects.filter(transaction_id = trId, archived = False ).only("event_id", "verified").first()
+        transaction = (
+            TransactionTable.objects
+            .filter(transaction_id=trId, archived=False)
+            .select_related("event_id")
+            .only("event_id__event_id", "verified")
+            .first()
+        )
         if transaction is not None and transaction.event_id:
             events.append({
                 "eventId": transaction.event_id.event_id,
                 "verified": transaction.verified
             })
 
-    # print(events)
     return events
 
 
@@ -122,86 +154,103 @@ def method_not_allowed():
 
 def send_forget_password_mail(email , token, name):
     subject = 'Your forget password link'
-    message = ForgetPasswordHtml(name, f"{settings.FRONTEND_LINK}/changepassword/{token}/")
+    reset_url = f"{settings.FRONTEND_LINK.rstrip('/')}/changepassword/{token}/"
+    message = ForgetPasswordHtml(name, reset_url)
     email_from = settings.EMAIL_HOST_USER
     recipient_list = [email]
-    send_mail(subject , "",from_email = email_from , recipient_list=recipient_list,fail_silently=True, html_message=message)
-    return True
+    try:
+        sent = send_mail(
+            subject,
+            "",
+            from_email=email_from,
+            recipient_list=recipient_list,
+            fail_silently=False,
+            html_message=message,
+        )
+        return bool(sent)
+    except (smtplib.SMTPException, OSError, ValueError) as err:
+        logger.warning("Failed to send forget password email: %s", err)
+        return False
 
 def send_delete_transaction_mail(email , event_name):
     subject = 'Transaction not verified!'
     message = f'Hi , Your transaction_id is not verified for the event {event_name}. Kindly contact admin of Petrichor.'
     email_from = settings.EMAIL_HOST_USER
     recipient_list = [email]
-    send_mail(subject , message ,email_from , recipient_list, fail_silently=True)
-    return True
+    try:
+        sent = send_mail(subject, message, email_from, recipient_list, fail_silently=False)
+        return bool(sent)
+    except (smtplib.SMTPException, OSError, ValueError) as err:
+        logger.warning("Failed to send delete transaction email: %s", err)
+        return False
 
 def send_event_registration_mail(emails,event,verified):
-    subject = 'Petrichor Event: ' + event
-    message = (f'''We have received your registration for the event :{event}. Please visit the website for venue and date. You can also contact us here 
-      <a href="{settings.FRONTEND_LINK}/contactUs">Contact Us</a>
+    safe_event = escape(str(event))
+    frontend_base = settings.FRONTEND_LINK.rstrip('/')
+    subject = 'Petrichor Event: ' + str(event)
+    message = (f'''We have received your registration for the event :{safe_event}. Please visit the website for venue and date. You can also contact us here 
+      <a href="{frontend_base}/contactUs">Contact Us</a>
     ''')
     if not verified:
         message += '<strong>Please note your registration has not been verified by our team till now. We will will verify your payment and mail you a confirmation mail soon.</strong>'
-    message +=f"<br> Thank you for participating in Petrichor'2026"
+    message +=f"<br> Thank you for participating in Petrichor'{settings.YEAR}"
     message = messageUser(" from the Petrichor Team",message)
     email_from = settings.EMAIL_HOST_USER
     recipient_list = emails
     try:
       send_mail(subject , "",from_email = email_from , recipient_list=recipient_list,fail_silently=False, html_message=message)
-    except smtplib.SMTPException as e:
-        print(e)
+    except (smtplib.SMTPException, OSError, ValueError) as err:
+        logger.warning("Failed to send event registration email: %s", err)
         return False
     return True
 
 def send_event_verification_mail(emails, trIds,event):
-    subject = 'Petrichor Event: ' + event
-    # message = (f'''Your Payment for the event <strong>{event}</strong> Registration with transaction Id:<strong> {trIds} </strong> has been confirmed. In case you need accomodation, the details are mentioned below in the google form. If you have any queries please contact either Nikhil(8590118650) or Ajul(8921154307).
-    #            <br/><br/><a href="https://forms.gle/JBAWLd7U2J9RPoFe7">Accomodation</a><br/><br/>
-    #            Accomodation Form: https://forms.gle/JBAWLd7U2J9RPoFe7
-    #            <br/><br/><br/> You can also contact us here 
-    #   <a href="{settings.FRONTEND_LINK}/contactUs">Contact Us</a><br/><br/>
-    # ''')
-
-    # TODO may need to add accomodation link
-    message = (f'''Your Payment for the event <strong>{event}</strong> Registration with transaction Id:<strong> {trIds} </strong> has been confirmed. In case you need accomodation, the details are mentioned below in the google form. If you have any queries please contact either Abhijith(8075821728) or Rizwan(9207267393).
+    safe_event = escape(str(event))
+    safe_trIds = escape(str(trIds))
+    frontend_base = settings.FRONTEND_LINK.rstrip('/')
+    subject = 'Petrichor Event: ' + str(event)
+    message = (f'''Your Payment for the event <strong>{safe_event}</strong> Registration with transaction Id:<strong> {safe_trIds} </strong> has been confirmed. In case you need accomodation, the details are mentioned below in the google form. If you have any queries please contact either Abhijith(8075821728) or Rizwan(9207267393).
                <br/><br/><a href="https://forms.gle/7WDJMbCwVXSMAWcV9">Accomodation</a><br/><br/>
                 Accomodation Form: https://forms.gle/7WDJMbCwVXSMAWcV9
                 <br/><br/><br/> You can also contact us here 
-      <a href="{settings.FRONTEND_LINK}/contactUs">Contact Us</a><br/><br/>
+      <a href="{frontend_base}/contactUs">Contact Us</a><br/><br/>
     ''')
-    message +=f"<br> Thank you for participating in Petrichor'2026."
+    message +=f"<br> Thank you for participating in Petrichor'{settings.YEAR}."
     message = messageUser(" from the Petrichor Team",message)
     email_from = settings.EMAIL_HOST_USER
     recipient_list = emails
     try:
       send_mail(subject , "",from_email = email_from , recipient_list=recipient_list,fail_silently=False, html_message=message)
-    except smtplib.SMTPException:
-        print(e)
+    except (smtplib.SMTPException, OSError, ValueError) as err:
+        logger.warning("Failed to send event verification email: %s", err)
         return False
     return True
 
 def send_event_unverification_mail(emails, trIds,event):
-    subject = 'Petrichor Event: ' + event
-    message = (f'''We have <strong>unverified and deleted</strong> your registration for the event :{event} with given transactionId: {trIds}. Now, you can re-register for the event. You can also contact us here 
-      <a href="{settings.FRONTEND_LINK}/contactUs">Contact Us</a>
+    safe_event = escape(str(event))
+    safe_trIds = escape(str(trIds))
+    frontend_base = settings.FRONTEND_LINK.rstrip('/')
+    subject = 'Petrichor Event: ' + str(event)
+    message = (f'''We have <strong>unverified and deleted</strong> your registration for the event :{safe_event} with given transactionId: {safe_trIds}. Now, you can re-register for the event. You can also contact us here 
+      <a href="{frontend_base}/contactUs">Contact Us</a>
     ''')
-    message +=f"<br> Thank you for participating in Petrichor'2026"
+    message +=f"<br> Thank you for participating in Petrichor'{settings.YEAR}"
     message = messageUser(" from the Petrichor Team",message)
     email_from = settings.EMAIL_HOST_USER
     recipient_list = emails
     try:
       send_mail(subject , "",from_email = email_from , recipient_list=recipient_list,fail_silently=False, html_message=message)
-    except smtplib.SMTPException:
-        print(e)
+    except (smtplib.SMTPException, OSError, ValueError) as err:
+        logger.warning("Failed to send event unverification email: %s", err)
         return False
     return True
 
 def send_user_verification_mail(email:str,token):
-    subject = f'Petrichor \'2026 Registration' 
-    verification_link = f"{settings.BACKEND_LINK}api/login/verify/{token}/"
+    subject = f"Petrichor '{settings.YEAR} Registration"
+    verification_link = f"{settings.BACKEND_LINK.rstrip('/')}/api/login/verify/{token}/"
+    frontend_base = settings.FRONTEND_LINK.rstrip('/')
     message = (f'''<div>
-                <p>We have received a registration request for this email at <a href="{settings.FRONTEND_LINK}">Petrichor \'2026</a>\
+                <p>We have received a registration request for this email at <a href="{frontend_base}">Petrichor '{settings.YEAR}</a>
                   Please click here to verify your registration <br>
                </p>
                <center><a class="button-green button" style="color:white;" href="{verification_link}">Verify</a></center>
@@ -209,30 +258,50 @@ def send_user_verification_mail(email:str,token):
                   If above button does not works, you can click on the following link:
                   <a href="{verification_link}">{verification_link}</a>
                   Ignore this message if you don't recognize this request.  
-                  You can also contact us here <a href="{settings.FRONTEND_LINK}/contactUs">Contact Us</a>
+                  You can also contact us here <a href="{frontend_base}/contactUs">Contact Us</a>
                </p>
                </div>
     ''')
-    message +=f"<p><br> Thank you for participating in Petrichor'2026.</p>"
+    message +=f"<p><br> Thank you for participating in Petrichor'{settings.YEAR}.</p>"
     message = messageUser(" from the Petrichor Team",message)
     email_from = settings.EMAIL_HOST_USER
     recipient_list = [email]
     try:
       send_mail(subject , "",from_email = email_from , recipient_list=recipient_list, fail_silently=False, html_message=message)
-    except smtplib.SMTPException as e:
-        print(e)
+    except (smtplib.SMTPException, OSError, ValueError) as err:
+        logger.warning("Failed to send user verification email: %s", err)
         return False
     return True
 
-def get_forget_token(email):
+def _password_fingerprint(password_hash: str) -> str:
+    return hashlib.sha256(password_hash.encode("utf-8")).hexdigest()[:16]
+
+def get_forget_token(email: str):
     return PetrichroSigner.sign(email)
 
-def get_email_from_token(token:str):
-    token = PetrichroSigner.unsign(token,max_age=settings.FORGET_TOKEN_MAX_AGE)
-    return token
+def get_password_reset_token(user: User) -> str:
+    payload = f"{user.username}|{_password_fingerprint(user.password)}"
+    return PetrichroSigner.sign(payload)
+
+def get_email_from_token(token: str):
+    payload = PetrichroSigner.unsign(token, max_age=settings.FORGET_TOKEN_MAX_AGE)
+    if "|" in payload:
+        email, pwd_fp = payload.rsplit("|", 1)
+        return email, pwd_fp
+    return payload, None
+
+def get_verification_token(email: str) -> str:
+    return VerifySigner.sign(email)
+
+def get_email_from_verification_token(token: str) -> str:
+    return VerifySigner.unsign(token, max_age=settings.FORGET_TOKEN_MAX_AGE)
 
 # reference - https://github.com/ActiveCampaign/postmark-templates/blob/main/templates/basic-full/password-reset/content.html
 def ForgetPasswordHtml(name,action_url):
+    valid_minutes = max(1, int(settings.FORGET_TOKEN_MAX_AGE.total_seconds() // 60))
+    safe_name = escape(str(name))
+    safe_action_url = escape(str(action_url))
+    safe_frontend = escape(settings.FRONTEND_LINK.rstrip('/'))
     return f'''
     <html xmlns="http://www.w3.org/1999/xhtml">
   <head>
@@ -665,15 +734,15 @@ def ForgetPasswordHtml(name,action_url):
     </style>
   </head>
   <body>
-    <span class="preheader">Use this link to reset your password. The link is only valid for 24 hours.</span>
+    <span class="preheader">Use this link to reset your password. The link is only valid for {valid_minutes} minutes.</span>
     <table class="email-wrapper" width="100%" cellpadding="0" cellspacing="0" role="presentation">
       <tr>
         <td align="center">
           <table class="email-content" width="100%" cellpadding="0" cellspacing="0" role="presentation">
             <tr>
               <td class="email-masthead">
-                <a href="{settings.FRONTEND_LINK}" class="f-fallback email-masthead_name">
-                Petrichor 2026
+                <a href="{safe_frontend}" class="f-fallback email-masthead_name">
+                Petrichor {settings.YEAR}
               </a>
               </td>
             </tr>
@@ -685,8 +754,8 @@ def ForgetPasswordHtml(name,action_url):
                   <tr>
                     <td class="content-cell">
                       <div class="f-fallback">
-                        <h1>Hi {name},</h1>
-                        <p>You recently requested to reset your password for your Petrichor 2026 account. Use the button below to reset it. <strong>This password reset is only valid for the next 24 hours.</strong></p>
+                        <h1>Hi {safe_name},</h1>
+                        <p>You recently requested to reset your password for your Petrichor {settings.YEAR} account. Use the button below to reset it. <strong>This password reset is only valid for the next {valid_minutes} minutes.</strong></p>
                         <!-- Action -->
                         <table class="body-action" align="center" width="100%" cellpadding="0" cellspacing="0" role="presentation">
                           <tr>
@@ -696,7 +765,7 @@ def ForgetPasswordHtml(name,action_url):
                               <table width="100%" border="0" cellspacing="0" cellpadding="0" role="presentation">
                                 <tr>
                                   <td align="center">
-                                    <a href="{action_url}" class="f-fallback button button--green" target="_blank">Reset your password</a>
+                                    <a href="{safe_action_url}" class="f-fallback button button--green" target="_blank">Reset your password</a>
                                   </td>
                                 </tr>
                               </table>
@@ -705,13 +774,13 @@ def ForgetPasswordHtml(name,action_url):
                         </table>
                         
                         <p>Thanks,
-                          <br>The Petrichor 2026 team</p>
+                          <br>The Petrichor {settings.YEAR} team</p>
                         <!-- Sub copy -->
                         <table class="body-sub" role="presentation">
                           <tr>
                             <td>
                               <p class="f-fallback sub">If you’re having trouble with the button above, copy and paste the URL below into your web browser.</p>
-                              <p class="f-fallback sub">{action_url}</p>
+                              <p class="f-fallback sub">{safe_action_url}</p>
                             </td>
                           </tr>
                         </table>
@@ -730,6 +799,8 @@ def ForgetPasswordHtml(name,action_url):
 '''
 
 def messageUser(name,message:str):
+    safe_name = escape(str(name))
+    safe_frontend = escape(settings.FRONTEND_LINK.rstrip('/'))
     return f'''
     <html xmlns="http://www.w3.org/1999/xhtml">
   <head>
@@ -1169,8 +1240,8 @@ def messageUser(name,message:str):
           <table class="email-content" width="100%" cellpadding="0" cellspacing="0" role="presentation">
             <tr>
               <td class="email-masthead">
-                <a href="{settings.FRONTEND_LINK}" class="f-fallback email-masthead_name">
-                Petrichor 2026
+                <a href="{safe_frontend}" class="f-fallback email-masthead_name">
+                Petrichor {settings.YEAR}
               </a>
               </td>
             </tr>
@@ -1182,10 +1253,10 @@ def messageUser(name,message:str):
                   <tr>
                     <td class="content-cell">
                       <div class="f-fallback">
-                        <h1>Hi {name},</h1>
+                        <h1>Hi {safe_name},</h1>
                         {message}                        
                         <p>Thanks,
-                          <br>Team Petrichor'2026</p>
+                          <br>Team Petrichor'{settings.YEAR}</p>
                       </div>
                     </td>
                   </tr>

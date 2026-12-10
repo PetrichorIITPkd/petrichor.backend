@@ -1,12 +1,9 @@
 
-from django.contrib.auth.models import AnonymousUser
 import json
-from collections import OrderedDict
 from rest_framework_simplejwt.exceptions import TokenError
 from django.http import HttpRequest, HttpResponse
-from app.models import Profile
 
-from utils import AUTH_EXEMPT, PetrichorAuthenticator, Refreshserializer
+from utils import PetrichorAuthenticator
 
 class PetrichorAuthMiddleware(object):
     '''
@@ -51,6 +48,7 @@ class PetrichorAuthMiddleware(object):
             try:
                 user = PetrichorAuthenticator.authenticate(request)  # type: ignore
                 resp_data:dict = {
+                    "refreshed": False,
                     "loggedIn":False
                 }
                 if user is not None:  # If we got some data here, then user is already authorized

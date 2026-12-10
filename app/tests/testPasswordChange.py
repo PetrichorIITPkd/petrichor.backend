@@ -1,5 +1,6 @@
 
-from django.test import TestCase
+from datetime import timedelta
+from django.test import TestCase, override_settings
 from django.test import Client
 from app.models import Institute, User,Profile
 from django.urls import reverse
@@ -123,9 +124,9 @@ class ChangePasswordTest(TestCase):
         }, content_type="application/json")
         self.assertEqual(response.status_code, 400)  # Assuming 400 for bad request due to weak password
 
+    @override_settings(FORGET_TOKEN_MAX_AGE=timedelta(seconds=-1))
     def test_change_password_with_expired_token(self):
-        expired_token = "csk20020@gmail.com:1sdVox:rLDr9ATr2Ao5zbullIhE90SG_T2oV4LPGUXshDT4ftg"  # Simulate an expired token
-        response = self.client.post(f'/api/change-password/{expired_token}/', {
+        response = self.client.post(f'/api/change-password/{self.token}/', {
             "new_password": "newpassword123"
         }, content_type="application/json")
         self.assertEqual(response.status_code, 401)

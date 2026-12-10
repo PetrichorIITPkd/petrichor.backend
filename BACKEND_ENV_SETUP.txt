@@ -1,0 +1,185 @@
+================================================================================
+PETRICHOR BACKEND — ENVIRONMENT RECONSTRUCTION & SETUP GUIDE
+================================================================================
+Repository: PetrichorIITPkd/petrichor.backend
+Env File Location (Local): petrichor.backend/petri_ca/.env
+Template File: petrichor.backend/petri_ca/.env.example
+Loader: petri_ca/settings.py -> load_dotenv(os.path.join(BASE_DIR, "petri_ca", ".env"))
+
+IMPORTANT:
+- Do NOT place the local .env file only at petrichor.backend/.env unless you
+  know settings.py loads from petri_ca/.env. Put it in petrichor.backend/petri_ca/.env.
+- On production hosting (Vercel, Render, Railway, Heroku), do NOT upload a .env
+  file. Set all production variables in the hosting platform's Environment
+  Variables dashboard.
+- Never commit any real .env file or secrets.
+
+--------------------------------------------------------------------------------
+1. COMPLETE VARIABLE REFERENCE
+--------------------------------------------------------------------------------
+
+1) SECRET_KEY
+   - Required: YES (locally and in production)
+   - Default: None (Django raises ImproperlyConfigured if empty)
+   - Format: Random 50+ character high-entropy string
+   - Consumed by: petri_ca/settings.py (line 29), Django cryptographic signing & JWT
+   - Source: Generate yourself:
+       python -c "from django.core.management.utils import get_random_secret_key; print(get_random_secret_key())"
+   - Security: Must be unique per environment (dev vs prod), kept secret, and
+     different from FORGET_KEY. Rotating it invalidates existing JWTs/sessions.
+
+2) DEBUG
+   - Required: Optional (recommended explicitly set in both dev and prod)
+   - Default: False (because settings checks `os.environ.get('DEBUG') == "True"`)
+   - Expected format: Exact string "True" or "False" (case-sensitive)
+   - Consumed by: petri_ca/settings.py (line 32)
+   - Behavior controlled by DEBUG:
+     * DEBUG="True": Uses local SQLite (db.sqlite3), FRONTEND_LINK=http://localhost:5173,
+       BACKEND_LINK=http://127.0.0.1:8001/, ALLOWED_HOSTS=['localhost','127.0.0.1'],
+       CSRF_COOKIE_SECURE=False, SESSION_COOKIE_SECURE=False.
+     * DEBUG="False" (or unset): Uses PostgreSQL via DATABASE_URL, production
+       FRONTEND_LINK/BACKEND_LINK, ALLOWED_HOSTS=['petrichor-backend.vercel.app'],
+       secure cookies enabled.
+   - Security: MUST be "False" (or unset) in production.
+
+3) DATABASE_URL
+   - Required: NO locally (when DEBUG=True, SQLite is used); YES in production (when DEBUG=False)
+   - Default: None
+   - Format: PostgreSQL URL supported by dj-database-url and psycopg2-binary:
+     postgres://USER:PASSWORD@HOST:PORT/DB_NAME?sslmode=require
+   - Consumed by: petri_ca/settings.py -> dj_database_url.parse(os.environ.get("DATABASE_URL"))
+   - Source: Obtain from your managed PostgreSQL provider dashboard (e.g., Neon,
+     Supabase, Vercel Postgres, Railway, Render, RDS).
+   - Security: Contains database credentials; production-only in hosting secrets.
+
+4) YEAR
+   - Required: Optional (recommended to set explicitly)
+   - Default: "2026"
+   - Format: 4-digit year string (e.g., "2026")
+   - Consumed by: petri_ca/settings.py (line 33), internal/views.py (get_next_id)
+   - Cross-repo dependency: Must match YEAR in petrichor.events/download.js and
+     YEAR in finance.petrichor.
+   - Source: Fest edition year.
+
+5) PASSWORD
+   - Required: YES (locally if calling /internal/*, and ALWAYS in production)
+   - Default: None (internal endpoints fail closed if PASSWORD is missing/empty)
+   - Format: High-entropy string (e.g., 32+ URL-safe characters)
+   - Consumed by: petri_ca/settings.py (line 34), internal/views.py (verifyTR,
+     unverifyTRs, addEvent, updateEvent, get_event_data, get_image_data,
+     get_next_id, allEvents, allImages, allImagesInfo, display_sheet, getAllUsers)
+   - Cross-repo dependency: MUST EXACTLY MATCH:
+     * `pass` in petrichor.events (server load & download.js)
+     * `backend_pass` in finance.petrichor
+   - Source: Generate yourself (`python -c "import secrets; print(secrets.token_urlsafe(32))"`).
+   - Security: Protects all administrative, event-management, transaction
+     verification, and PII-returning internal endpoints. Never expose to browsers.
+
+6) COUPON_CODES
+   - Required: Optional (required only if discount coupons are active)
+   - Default: Empty list [] (when unset or empty)
+   - Format: Comma-separated coupon codes with NO spaces, e.g.: CODE01,CODE02
+     (Note: petrichor.events PaymentForm.svelte enforces maxlength="6" on input.)
+   - Consumed by: petri_ca/settings.py (line 35), app/views.py (apply_event_paid)
+   - Cross-repo dependency: MUST EXACTLY MATCH `coupons` in petrichor.events.
+   - Source: Chosen by the fest team/organizers.
+
+7) FORGET_KEY
+   - Required: YES (used at module import time by utils.py -> TimestampSigner)
+   - Default: None (if None, TimestampSigner falls back to SECRET_KEY or fails;
+     must be explicitly set to a dedicated secret)
+   - Format: Random secret string
+   - Consumed by: petri_ca/settings.py (line 119), utils.py (PetrichroSigner)
+   - Source: Generate yourself (`python -c "import secrets; print(secrets.token_urlsafe(32))"`).
+   - Dependencies: Used together with FORGET_SALT_KEY for both email verification
+     links and password reset links. Also needed in GitHub Actions CI (.github/workflows/petrichor.yaml).
+   - Security: Rotating FORGET_KEY invalidates outstanding email verification and
+     password reset links (which expire in 5 minutes anyway).
+
+8) FORGET_SALT_KEY
+   - Required: YES (used at module import time by utils.py -> TimestampSigner)
+   - Default: None (Django TimestampSigner requires a non-None salt string)
+   - Format: Random salt string
+   - Consumed by: petri_ca/settings.py (line 118), utils.py (PetrichroSigner)
+   - Source: Generate yourself (`python -c "import secrets; print(secrets.token_urlsafe(24))"`).
+   - Dependencies: Paired with FORGET_KEY. Also needed in GitHub Actions CI.
+
+9) MAIL_HOST
+   - Required: Optional for local tests/startup; REQUIRED for sending emails
+     (signup verification, resend verification, password reset, event registration,
+     transaction verification/unverification, grievance emails, developer error emails)
+   - Default: None
+   - Format: Gmail email address (EMAIL_HOST is hardcoded to 'smtp.gmail.com' with TLS)
+   - Consumed by: petri_ca/settings.py (line 243 -> EMAIL_HOST_USER), utils.py, app/views.py
+   - Source: Dedicated Gmail account used by Petrichor.
+   - Behavior without it: App starts and non-email endpoints work, but signup,
+     reverify, forget-password, and grievance endpoints fail with email delivery errors
+     (returning 500) unless EMAIL_BACKEND is overridden for local testing.
+
+10) MAIL_PWD
+   - Required: Same as MAIL_HOST (REQUIRED whenever real SMTP email sending is enabled)
+   - Default: None
+   - Format: 16-character Gmail App Password (generated via Google Account ->
+     Security -> 2-Step Verification -> App passwords). Regular Gmail account
+     passwords will be rejected by smtp.gmail.com.
+   - Consumed by: petri_ca/settings.py (line 244 -> EMAIL_HOST_PASSWORD)
+   - Source: Obtain from Google Account App Passwords for MAIL_HOST.
+   - Can email operate without it? No, smtp.gmail.com requires SMTP AUTH with
+     a valid App Password. Local automated tests use Django's locmem email backend
+     so they do not need real MAIL_PWD.
+
+11) MAIL_PORT
+   - Required: Optional
+   - Default: 587 (STARTTLS port for smtp.gmail.com)
+   - Format: Integer port string (e.g., "587")
+   - Consumed by: petri_ca/settings.py (line 245 -> EMAIL_PORT)
+   - Dependency: EMAIL_USE_TLS = True is hardcoded, so port 587 is expected.
+
+12) Optional Deployment / Override Variables (added for deployment flexibility):
+   - ALLOWED_HOSTS: Optional comma-separated hostnames (e.g.,
+     `petrichor-backend.vercel.app,petri-back.vercel.app`). Defaults to
+     `petrichor-backend.vercel.app` when DEBUG=False and `localhost,127.0.0.1`
+     when DEBUG=True.
+   - FRONTEND_LINK: Optional override for redirect/email links. Defaults to
+     `https://petrichor.events/` (prod) or `http://localhost:5173` (DEBUG).
+   - BACKEND_LINK: Optional override for verification email links. Defaults to
+     `https://petrichor-backend.vercel.app/` (prod) or `http://127.0.0.1:8001/` (DEBUG).
+   - JWT_ACCESS_TOKEN_DAYS: Optional integer days for JWT access token lifetime.
+     Defaults to 7 (or configurable per deployment policy).
+
+--------------------------------------------------------------------------------
+2. CLASSIFICATION SUMMARY
+--------------------------------------------------------------------------------
+Values YOU must generate:
+  - SECRET_KEY
+  - FORGET_KEY
+  - FORGET_SALT_KEY
+  - PASSWORD
+
+Values YOU must obtain from external services:
+  - DATABASE_URL (PostgreSQL provider, production only)
+  - MAIL_HOST (Gmail address)
+  - MAIL_PWD (Gmail App Password)
+
+Values determined by fest configuration (must match frontend):
+  - YEAR (2026)
+  - COUPON_CODES (must match frontend `coupons`)
+  - PASSWORD (must match frontend `pass` and finance `backend_pass`)
+
+Values with safe defaults:
+  - DEBUG (defaults to False in prod; set "True" locally)
+  - MAIL_PORT (defaults to 587)
+  - ALLOWED_HOSTS, FRONTEND_LINK, BACKEND_LINK, JWT_ACCESS_TOKEN_DAYS
+
+--------------------------------------------------------------------------------
+3. VERIFICATION WITHOUT PRINTING SECRETS
+--------------------------------------------------------------------------------
+Run from petrichor.backend/:
+  ./venv/bin/python -c "
+  import os; from pathlib import Path; from dotenv import load_dotenv
+  load_dotenv(Path('petri_ca/.env'))
+  keys = ['SECRET_KEY','DEBUG','DATABASE_URL','YEAR','PASSWORD','COUPON_CODES','FORGET_KEY','FORGET_SALT_KEY','MAIL_HOST','MAIL_PWD','MAIL_PORT']
+  for k in keys:
+      v = os.environ.get(k)
+      print(f'{k}: {\"SET (len=\" + str(len(v)) + \")\" if v else \"MISSING/EMPTY\"}')
+  "

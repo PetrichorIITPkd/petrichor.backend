@@ -1,0 +1,848 @@
+================================================================================
+PETRICHOR BACKEND — CHANGELOG, SECURITY AUDIT, AND TEST REPORT
+================================================================================
+Repository: PetrichorIITPkd/petrichor.backend
+Working Branch: audit-and-repair (branched from main with uncommitted user edits preserved)
+Date: 2026-12-07
+
+NOTE: Sensitive values (secrets, passwords, API keys, database URLs, email
+credentials, tokens) are strictly omitted/redacted from this document.
+
+================================================================================
+1. PRESERVED UNCOMMITTED USER CHANGES AT START OF AUDIT
+================================================================================
+Before making any modifications, the following uncommitted changes were present
+in the working tree and were preserved:
+
+In petrichor.backend:
+- app/views.py:
+  - Moved is_valid_string() out of validateSignUpData() to module scope.
+  - Changed signup password regex to r"^[a-zA-Z0-9_@]+$".
+  - Fixed signup exception tuple: except (MultiValueDictKeyError,ValueError,KeyError):.
+  - Assigned user_registration = UserRegistrations.objects.create(...) on new record.
+  - Added password length and character checks in ChangePassword().
+  - Changed verifyUser() redirects to {FRONTEND_LINK.rstrip('/')}/login?verified=...
+  - Added Profile.DoesNotExist guard in authenticated().
+  - Fixed deregister_event() hasattr check and transaction.event_id_id comparison.
+- internal/apps.py: Trailing newline added.
+- petri_ca/settings.py:
+  - Removed duplicate import dj_database_url.
+  - Set DEBUG BACKEND_LINK = "http://127.0.0.1:8001/".
+  - Set CSRF_COOKIE_SECURE = not DEBUG, CSRF_COOKIE_HTTPONLY = not DEBUG.
+  - Replaced invalid ALLOWED_HOSTS / CORS_ORIGIN_WHITELIST with clean
+    ALLOWED_HOSTS, CORS_ALLOWED_ORIGINS, and CORS_ALLOWED_ORIGIN_REGEXES.
+  - Added comment "#check this shit" on SIMPLE_JWT ACCESS_TOKEN_LIFETIME.
+  - Changed TIME_ZONE = 'Asia/Kolkata'.
+  - Changed EMAIL_PORT = int(os.getenv('MAIL_PORT', '587')).
+
+In petrichor.events:
+- src/lib/index.ts:
+  - Switched backend_url to 'http://127.0.0.1:8001/' for local development.
+- src/routes/login/+page.svelte:
+  - Added verificationStatus query-param banner reading ?verification=...
+
+================================================================================
+2. COMPLETE API ENDPOINT INVENTORY
+================================================================================
+
+--- Public / User-Facing Endpoints (petri_ca/urls.py -> app/urls.py: /api/) ---
+
+1. POST /api/register/ (app.views.signup, name="signup")
+   - Purpose: Register a new user, create User + Profile + Institute + UserRegistrations, send email verification link.
+   - Auth: Public (AllowAny). Exempt from PetrichorAuthMiddleware.
+   - Request JSON: {username, email, password, phone, college, gradyear, institype, stream}
+   - Response JSON:
+     - 200: {status: 200, success: true, username, message}
+     - 400: {status: 400, success: false, username, message: "Email already registered"}
+     - 500: {status: 500, success: false, message}
+   - Models: django.contrib.auth.models.User, app.models.Institute, app.models.Profile, app.models.UserRegistrations
+   - External deps: SMTP email (send_user_verification_mail, send_error_mail), TimestampSigner
+   - Consumers: petrichor.events (src/routes/register/+page.server.ts)
+
+2. POST /api/login/ (app.views.LoginUser, name="login")
+   - Purpose: Authenticate verified user and issue JWT access token.
+   - Auth: Public (AllowAny). Exempt from PetrichorAuthMiddleware.
+   - Request JSON: {username (email), password}
+   - Response JSON:
+     - 200: {status: 200, success: true, token, username, message: "Logged in"}
+     - 400: {status: 400, success: false, token: null, username: null, message}
+     - 511: {status: 511, success: false, message: "Please verify you account first..."}
+   - Models: User, Profile
+   - External deps: djangorestframework-simplejwt
+   - Consumers: petrichor.events (src/routes/login/+page.server.ts)
+
+3. GET /api/login/verify/<token>/ (app.views.verifyUser, name="loginVerify")
+   - Purpose: Verify user email via signed token and redirect to frontend login page.
+   - Auth: Public (AllowAny; signed TimestampSigner token).
+   - Request: URL path parameter <token>
+   - Response: 302 Redirect to {FRONTEND_LINK}/login?verification=<status>
+   - Models: User, Profile
+   - External deps: TimestampSigner, SMTP email (re-sends on SignatureExpired, send_error_mail)
+   - Consumers: Email verification links -> redirects to petrichor.events/login
+
+4. POST /api/login/reverify/ (app.views.resend_verification, name="resend_verification")
+   - Purpose: Resend account verification email.
+   - Auth: Public (AllowAny).
+   - Request JSON: {email}
+   - Response JSON: 200 {status: 200, success: true, message} | 500 {status: 500, success: false, message}
+   - Models: User
+   - External deps: TimestampSigner, SMTP email
+   - Consumers: petrichor.events (src/routes/register/verify/+page.server.ts)
+
+5. POST /api/forget-password/ (app.views.ForgetPassword, name="forgetpassword")
+   - Purpose: Generate password-reset token and email reset link.
+   - Auth: Public (AllowAny).
+   - Request JSON: {email}
+   - Response JSON: 200 {status: 200, success: true, message} | 404 | 500
+   - Models: User, Profile
+   - External deps: TimestampSigner, SMTP email
+   - Consumers: petrichor.events (src/routes/forgotpassword/+page.server.ts)
+
+6. POST /api/change-password/<token>/ (app.views.ChangePassword, name="changepassword")
+   - Purpose: Validate reset token and update user's password.
+   - Auth: Public (AllowAny; signed TimestampSigner token).
+   - Request JSON: {new_password}
+   - Response JSON: 200 {status: 200, success: true, message} | 400 | 401 | 500 | 404
+   - Models: User
+   - External deps: TimestampSigner
+   - Consumers: petrichor.events (src/routes/changepassword/[token]/+page.server.ts)
+
+7. POST /api/send_grievance (app.views.send_grievance, name="send_grievance")
+   - Purpose: Forward contact/grievance message via email to Petrichor organizers.
+   - Auth: Public (AllowAny).
+   - Request JSON: {name, email, content}
+   - Response JSON: 200 {status: 200, success: true, message} | 500
+   - Models: None
+   - External deps: SMTP email
+   - Consumers: petrichor.events (src/routes/contactUs/+page.server.ts)
+
+8. POST /api/CA/verify/ (app.views.verifyCA, name="verifyCA")
+   - Purpose: Verify whether a Campus Ambassador code exists.
+   - Auth: Public (AllowAny).
+   - Request JSON: {CACode}
+   - Response JSON: 200 {status: 200|404, verified: bool, message} | 400 | 500
+   - Models: CAProfile
+   - External deps: None
+   - Consumers: petrichor.events (src/lib/components/PaymentForm.svelte, src/routes/payment/register/+page.server.ts)
+
+--- Authenticated User Endpoints (/api/auth/* — protected by PetrichorAuthMiddleware + JWT) ---
+
+9. POST /api/auth/ (app.views.authenticated, name="checks")
+   - Purpose: Return authenticated user's profile, CA details, and registered events.
+   - Auth: JWT Bearer token (PetrichorAuthMiddleware + IsAuthenticated).
+   - Request JSON: {getUser: bool, getEvents: bool}
+   - Response JSON: 200 {loggedIn, refreshed, access, status: 200, success: true, username, user_data, user_events, message} | 403 | 404 | 500
+   - Models: User, Profile, CAProfile, UserRegistrations, TransactionTable, Event, Institute
+   - External deps: None
+   - Consumers: petrichor.events (src/routes/+layout.svelte whoami)
+
+10. POST /api/auth/events/apply/paid/ (app.views.apply_event_paid, name="applyEventpaid")
+    - Purpose: Register user (and team participants) for a paid event with transaction ID, optional CA code, and optional coupon code. Auto-verifies if all participants have iitpkd.ac.in / smail.iitpkd.ac.in emails.
+    - Auth: JWT Bearer token (PetrichorAuthMiddleware + IsAuthenticated).
+    - Request JSON: {participants: list[str], eventId, transactionID, CACode, coupon}
+    - Response JSON: 200 {loggedIn, refreshed, access, status: 200, success: bool, message} | 439 | 500 | 403
+    - Models: Event, TransactionTable, UserRegistrations, CAProfile, User
+    - External deps: SMTP email
+    - Consumers: petrichor.events (src/routes/payment/register/+page.server.ts -> pay)
+
+11. POST /api/auth/events/apply/free/ (app.views.apply_event_free, name="applyEventfree")
+    - Purpose: Register user (and team participants) for a free event (or paid event when all participants are IIT Palakkad students).
+    - Auth: JWT Bearer token (PetrichorAuthMiddleware + IsAuthenticated).
+    - Request JSON: {participants: list[str], eventId}
+    - Response JSON: 200 {loggedIn, refreshed, access, status: 200, success: bool, message} | 500 | 403
+    - Models: Event, TransactionTable, UserRegistrations, User
+    - External deps: SMTP email
+    - Consumers: petrichor.events (src/routes/payment/register/+page.server.ts -> payfree)
+
+12. POST /api/auth/CA/create/ (app.views.create_ca_user, name="create_ca_user")
+    - Purpose: Create (or fetch existing) CAProfile for authenticated user and return CACode.
+    - Auth: JWT Bearer token (PetrichorAuthMiddleware + IsAuthenticated).
+    - Request JSON: {}
+    - Response JSON: 200 {loggedIn, refreshed, access, success: true, CACode} | 500 | 403
+    - Models: CAProfile
+    - External deps: None
+    - Consumers: petrichor.events (src/routes/CA/welcome/+page.svelte)
+
+(Note: app/views.py also contains unrouted functions: deregister_event, get_ca_user, unverifyCA.)
+
+--- Internal / Admin Endpoints (petri_ca/urls.py -> internal/urls.py: /internal/) ---
+
+13. POST /internal/verifyTR/ (internal.views.verifyTR, name="verifyTR")
+    - Purpose: Mark list of transaction IDs as verified, increment CA registration count, and email participants.
+    - Auth: Shared password in JSON body ("password" == settings.PASSWORD).
+    - Request JSON: {transaction_ids: list[str], password: str}
+    - Response JSON: 200 {status: 200, success: true, failed_transactions: list[str], message} | 500
+    - Models: TransactionTable, CAProfile, Event, User
+    - External deps: SMTP email
+    - Consumers: finance.petrichor (src/routes/sheets/[slug]/+page.server.ts)
+
+14. POST /internal/unverifyTR/ (internal.views.unverifyTRs, name="unvertrid")
+    - Purpose: Unverify and archive list of transaction IDs and email participants.
+    - Auth: Shared password in JSON body ("password" == settings.PASSWORD).
+    - Request JSON: {transaction_ids: list[str], password: str}
+    - Response JSON: 200 {status: 200, success: true, failed_transactions: list[str], message} | 500
+    - Models: TransactionTable, Event, User, CAProfile
+    - External deps: SMTP email
+    - Consumers: finance.petrichor (src/routes/sheets/[slug]/+page.server.ts)
+
+15. POST /internal/event/ (internal.views.get_event_data, name="getEvent")
+    - Purpose: Fetch full event metadata and markdown by event ID.
+    - Auth: Shared password in JSON body.
+    - Request JSON: {id: str, password: str}
+    - Response JSON: 200 {status: 200, success: true, eventId, name, fee, minMember, maxMember, isTeam, markdown, image_url, organizers, tags, message} | 500
+    - Models: Event
+    - External deps: None
+    - Consumers: petrichor.events (src/routes/payment/register/+page.server.ts, download.js), finance.petrichor (src/routes/events/[slug]/[itemId]/+page.server.ts)
+
+16. POST /internal/event/getNextId/ (internal.views.get_next_id, name="getNextId")
+    - Purpose: Compute next sequential numeric event ID for a given event type.
+    - Auth: Shared password in JSON body.
+    - Request JSON: {type: "Workshop"|"Informal"|"Technical"|"Cultural", password: str}
+    - Response JSON: 200 {status: 200, success: true, data: int, message} | 500
+    - Models: Event
+    - External deps: None
+    - Consumers: finance.petrichor (src/routes/events/[slug]/[itemId]/+page.server.ts)
+
+17. POST /internal/events/add/ (internal.views.addEvent, name="addEvent")
+    - Purpose: Create a new Event and upload/update organizer WebP images.
+    - Auth: Shared password in JSON body.
+    - Request JSON: {eventId, name, fee, minMember, maxMember, isTeam, markdown, image_url, organizers, tags, password}
+    - Response JSON: 200 {status: 200, message} | 500
+    - Models: Event, internal.models.Image
+    - External deps: Pillow (PIL)
+    - Consumers: finance.petrichor (src/routes/events/[slug]/[itemId]/+page.server.ts)
+
+18. POST /internal/events/update/ (internal.views.updateEvent, name="updateEvent")
+    - Purpose: Update an existing Event and its organizer images.
+    - Auth: Shared password in JSON body.
+    - Request JSON: {eventId, name?, fee?, minMember?, maxMember?, isTeam?, markdown?, image_url?, organizers?, tags?, password}
+    - Response JSON: 200 {status: 200, message} | 500
+    - Models: Event, internal.models.Image
+    - External deps: Pillow (PIL)
+    - Consumers: finance.petrichor (src/routes/events/[slug]/[itemId]/+page.server.ts)
+
+19. POST /internal/events/all/ (internal.views.allEvents, name="getAllEvent")
+    - Purpose: List all events (name, eventId, tags).
+    - Auth: Shared password in JSON body.
+    - Request JSON: {password}
+    - Response JSON: 200 {status: 200, data: list, message} | 501 | 502 | 500
+    - Models: Event
+    - External deps: None
+    - Consumers: petrichor.events (download.js), finance.petrichor (src/routes/events/[slug]/+page.server.ts)
+
+20. POST /internal/images/all/ (internal.views.allImages, name="getAllImages")
+    - Purpose: Return base64-encoded images for all organizer Image rows.
+    - Auth: Shared password in JSON body.
+    - Request JSON: {password}
+    - Response JSON: 200 {status: 200, data: list, message} | 501 | 502 | 500
+    - Models: internal.models.Image
+    - External deps: None
+    - Consumers: Legacy/admin bulk fetch
+
+21. POST /internal/images/info/ (internal.views.allImagesInfo, name="getAllImagesInfo")
+    - Purpose: Return list of all stored organizer image names.
+    - Auth: Shared password in JSON body.
+    - Request JSON: {password}
+    - Response JSON: 200 {status: 200, data: list[str], message} | 501 | 502 | 500
+    - Models: internal.models.Image
+    - External deps: None
+    - Consumers: petrichor.events (download.js)
+
+22. POST /internal/image/ (internal.views.get_image_data, name="getImage")
+    - Purpose: Return base64-encoded image by organizer name.
+    - Auth: Shared password in JSON body (CURRENTLY COMMENTED OUT — CRITICAL).
+    - Request JSON: {name, password}
+    - Response JSON: 200 {status: 200, success: true, image, name, message} | 500
+    - Models: internal.models.Image
+    - External deps: None
+    - Consumers: petrichor.events (download.js passes password), finance.petrichor (src/lib/index.ts & Person.svelte omit password)
+
+23. POST /internal/sheets/view/ (internal.views.display_sheet, name="display_sheet")
+    - Purpose: Return all non-archived event registrations, participant PII, and payment details grouped by event.
+    - Auth: NONE CURRENTLY (CRITICAL VULNERABILITY).
+    - Request JSON: {} (should require password)
+    - Response JSON: 200 {status: 200, data: dict, success: true, message} | 500
+    - Models: TransactionTable, Event, User, Profile, CAProfile
+    - External deps: None
+    - Consumers: finance.petrichor (src/routes/sheets/[slug]/+page.server.ts, src/lib/index.ts)
+
+24. POST /internal/sheets/users/ (internal.views.getAllUsers, name="get_users")
+    - Purpose: Return all registered users' PII (name, phone, email, gradyear, stream, college, joined, verified, CA, CAregistrations).
+    - Auth: NONE CURRENTLY (CRITICAL VULNERABILITY).
+    - Request JSON: {} (should require password)
+    - Response JSON: 200 {status: 200, data: list, success: true, message} | 500
+    - Models: User, Profile, Institute, CAProfile
+    - External deps: None
+    - Consumers: finance.petrichor (src/routes/users/[slug]/+page.server.ts)
+
+--- Django Admin & Static ---
+25. /admin/ — Django admin site.
+26. /static/<path> — Static files served via django.views.static.serve.
+
+(Note: petrichor.events/src/lib/index.ts also defines unused merch routes hasaddress/, address/add/, address/get/, payment/make/ which do not exist in petrichor.backend.)
+
+================================================================================
+3. VERIFICATION OF SECTION 5 QUESTIONABLE AREAS
+================================================================================
+1. Procfile -> CONFIRMED BROKEN: references `gunicorn userapi.wsgi` instead of `petri_ca.wsgi`.
+2. vercel.json -> CONFIRMED BROKEN: references `build_files.sh` while repo has `build.sh`.
+3. ALLOWED_HOSTS -> CONFIRMED ALREADY FIXED in uncommitted user edit (`petrichor-backend.vercel.app` in prod, `localhost`/`127.0.0.1` in dev), though `ALLOWED_HOSTS` should also support env override for non-Vercel hosts (`Procfile`).
+4. CORS configuration -> CONFIRMED ALREADY FIXED in uncommitted user edit (replaced `https://.petrichor.events` with `CORS_ALLOWED_ORIGINS` and `CORS_ALLOWED_ORIGIN_REGEXES`).
+5. DRF DEFAULT_PERMISSION_CLASSES -> CONFIRMED MISSING: `REST_FRAMEWORK` defines only `DEFAULT_AUTHENTICATION_CLASSES`, defaulting to `AllowAny`.
+6. Custom middleware scope -> CONFIRMED: `PetrichorAuthMiddleware` only protects `/api/auth*`, leaving `/internal/*` exempt.
+7. Internal sheets & users endpoints -> CONFIRMED CRITICAL: `/internal/sheets/view/` and `/internal/sheets/users/` expose all user PII and transaction data with zero authorization.
+8. Image retrieval endpoint -> CONFIRMED CRITICAL: `/internal/image/` (`get_image_data`) has its password check commented out.
+9. Signup exception expression -> CONFIRMED ALREADY FIXED in uncommitted user edit (`except (MultiValueDictKeyError,ValueError,KeyError):`).
+10. Password-reset email reporting success on failure -> CONFIRMED HIGH: `send_forget_password_mail` sets `fail_silently=True` and unconditionally returns `True`; `ForgetPassword` ignores return value.
+11. Password-reset email validity text mismatch -> CONFIRMED MEDIUM/HIGH: `ForgetPasswordHtml` claims "24 hours" while `FORGET_TOKEN_MAX_AGE = timedelta(minutes=5)`.
+12. JWT access-token lifetime -> CONFIRMED HIGH: `ACCESS_TOKEN_LIFETIME` is `timedelta(minutes=5,days=30)` (30d+5m) due to disabled refresh-token flow while docstring says 5 mins; frontend stores `session_id` cookie for 30 days with no refresh mechanism.
+13. Atomic transactions on signup & registration -> CONFIRMED HIGH: `signup`, `apply_event_paid`, `apply_event_free`, `updateUserRegTable`, `verifyTR`, `unverifyTRs`, `addEvent`, `updateEvent` lack `transaction.atomic()`, and `signup` rollback even deletes pre-existing `UserRegistrations` rows!
+
+================================================================================
+4. INITIAL AUDIT FINDINGS BY SEVERITY
+================================================================================
+
+CRITICAL:
+- C1: Unauthenticated PII & payment exposure on POST /internal/sheets/users/ and POST /internal/sheets/view/.
+- C2: Disabled password check on POST /internal/image/.
+- C3: Internal password verification fails open if PASSWORD env var is "" and uses non-constant-time `!=`.
+- C4: IIT Palakkad email check uses `.endswith("iitpkd.ac.in")` instead of domain boundary check (`@iitpkd.ac.in` / `@smail.iitpkd.ac.in`), allowing `attacker@evil-iitpkd.ac.in` to auto-verify paid events for free.
+- C5: Missing DRF `DEFAULT_PERMISSION_CLASSES` + missing `AnonymousUser` checks in `apply_event_free`, `create_ca_user`, `deregister_event`, `get_ca_user`, `unverifyCA`.
+
+HIGH:
+- H1: `Procfile` references non-existent `userapi.wsgi`; `vercel.json` references non-existent `build_files.sh`.
+- H2: `verifyUser` redirects with `?verified=true|...` while frontend `login/+page.svelte` reads `?verification=success|...` (and tests expect `success`).
+- H3: `signup` is non-atomic and deletes pre-existing `UserRegistrations` records on rollback, destroying teammate registration history.
+- H4: `updateUserRegTable`, `apply_event_paid`, `apply_event_free`, `verifyTR`, `unverifyTRs` lack `transaction.atomic()` and row locking (`select_for_update`), enabling race conditions and partial DB writes.
+- H5: `send_forget_password_mail` uses `fail_silently=True` and always returns `True`; `ForgetPassword` always returns 200 even when SMTP delivery fails.
+- H6: `send_event_verification_mail` and `send_event_unverification_mail` raise `NameError: name 'e' is not defined` on `SMTPException`; email helpers don't catch `OSError`/`ValueError`.
+- H7: `send_error_mail` mutates `request.data`, does NOT redact `new_password` / `confirm_pass` / `token`, and crashes on non-JSON-serializable values.
+- H8: `updateEvent` deletes `Event` (crashing with `ProtectedError` if transactions exist, or losing data before validation) when `fee` flips between 0 and >0.
+- H9: `addEvent` compares `minMember > maxMember` as strings before `int()` conversion (`"10" > "2"` is `False`).
+- H10: `get_event_data` is decorated with `@lru_cache` above `@api_view`, leaking `HttpRequest` objects in memory.
+- H11: `COUPON_CODES` defaults to `[""]` when env var is unset; empty `transactionID` allowed for non-IITPKD paid events.
+- H12: Verification and password-reset tokens share the exact same `TimestampSigner` key/salt/format (token confusion + reset tokens are reusable within 5 mins).
+- H13: `ChangePassword` error responses return `{"error": ...}` without `"status"`/`"message"`, causing frontend `changepassword/[token]` to display `"Unknown Error"`, and regex mismatch (`@` allowed in signup, blocked in `ChangePassword`).
+- H14: `ACCESS_TOKEN_LIFETIME` is `timedelta(minutes=5, days=30)` (excessive lifetime and mismatched with docstring).
+
+MEDIUM:
+- M1: `ForgetPasswordHtml` claims 24-hour validity when `FORGET_TOKEN_MAX_AGE` is 5 minutes.
+- M2: Double-slash URLs in emails (`https://petrichor.events//changepassword/...`, `//contactUs`) when `FRONTEND_LINK` has trailing slash.
+- M3: Unescaped user input in HTML emails (HTML injection risk in `ForgetPasswordHtml` / `messageUser`).
+- M4: `get_next_id` crashes with `ValueError` if any legacy event ID does not match `_<YEAR>`.
+- M5: `display_sheet` (`getDataFromID`) crashes if `team.user_id` is None or lacks a `Profile`, and has severe N+1 queries.
+- M6: `allImages` / `allImagesInfo` return HTTP 204 with a JSON body when empty (invalid HTTP 204 semantics, breaks `res.json()`).
+- M7: `verifyTR` does not reject archived transactions; `unverifyTRs` does not decrement `CAProfile.registration` when unverifying a previously verified transaction.
+- M8: `update_organizers` ignores error return values, can call `.delete()` on `None`, and has no image size/type guard.
+- M9: `apply_event_free` leaks raw `str(e)` exception details in 500 responses.
+- M10: `validateSignUpData` / `signup` / `ChangePassword` / `apply_event_*` crash with `AttributeError`/`TypeError` on non-string fields (`int` phone, non-string `username`/`email`/`password`, non-string participant entries).
+- M11: `settings.py` `DATABASES` in prod crashes unclearly if `DATABASE_URL` is missing; `MAIL_PORT=""` crashes `int("")`.
+- M12: `PetrichorAuthMiddleware` drops `"refreshed": False` key from `resp_data` on authenticated responses.
+- M13: Empty `app/tests.py` shadows `app/tests/` so `python manage.py test` finds 0 tests.
+- M14: Existing tests send real SMTP emails and fail due to deleted `.env` `FORGET_KEY`/`COUPON_CODES` and changed `verifyUser` redirect.
+
+LOW:
+- L1: `.guthib/workflows/migrations.yml` typoed directory, targets Python 3.7-3.9 with Django 5.0, auto-pushes to `main`.
+- L2: `runtime.txt` & `vercel.json` specify Python 3.11 while CI/venv use Python 3.12.
+- L3: Commented-out dead code blocks in `settings.py`, `app/views.py`, `internal/views.py`, debug `print()` statements.
+- L4: `unverifTR`, `cancelTR`, `get_ca_user`, `unverifyCA` are unrouted dead views containing bugs (`Event.objects.filter(...).name`, `Profile.objects.get(email=...)`).
+
+================================================================================
+5. CHANGES LOG (UPDATED IMMEDIATELY AFTER EACH MODIFICATION)
+================================================================================
+(Changes will be appended below as they are implemented and tested.)
+
+--------------------------------------------------------------------------------
+CHANGE 1
+--------------------------------------------------------------------------------
+1. Change number: 1
+2. Repository: PetrichorIITPkd/petrichor.backend
+3. File path: petri_ca/settings.py
+4. Section modified: COUPON_CODES, FRONTEND_LINK, BACKEND_LINK, ALLOWED_HOSTS,
+   REST_FRAMEWORK, SIMPLE_JWT, DATABASES, EMAIL_PORT, SECURE_PROXY_SSL_HEADER
+5. Original problem:
+   - COUPON_CODES defaulted to [""] when COUPON_CODES env var was unset/empty.
+   - REST_FRAMEWORK had no DEFAULT_PERMISSION_CLASSES (defaulting to AllowAny).
+   - SIMPLE_JWT["ACCESS_TOKEN_LIFETIME"] was timedelta(minutes=5, days=30).
+   - ALLOWED_HOSTS / FRONTEND_LINK / BACKEND_LINK had no env override support.
+   - Production DATABASES called dj_database_url.parse(None) if DATABASE_URL was missing.
+   - EMAIL_PORT crashed with ValueError if MAIL_PORT was "".
+   - SECURE_PROXY_SSL_HEADER was missing for reverse-proxy HTTPS deployments.
+   - Legacy commented-out settings block cluttered the file.
+6. Why incorrect/unsafe:
+   - Unset COUPON_CODES produced [""] and broke coupon tests/logic.
+   - AllowAny default permission leaves any view outside /api/auth* exposed if
+     author forgets explicit permissions.
+   - 30d+5m JWT lifetime is excessive without token revocation or refresh flow.
+   - Missing DATABASE_URL or empty MAIL_PORT caused obscure startup crashes.
+7. Exact modification made:
+   - Filtered/stripped COUPON_CODES so unset/empty yields [].
+   - Added DEFAULT_PERMISSION_CLASSES = ['rest_framework.permissions.IsAuthenticated'].
+   - Changed ACCESS_TOKEN_LIFETIME to timedelta(days=_jwt_access_days) (default 7,
+     configurable via JWT_ACCESS_TOKEN_DAYS).
+   - Added optional env overrides for ALLOWED_HOSTS, FRONTEND_LINK, BACKEND_LINK.
+   - Added ImproperlyConfigured guard when DEBUG=False and DATABASE_URL is missing.
+   - Added SECURE_PROXY_SSL_HEADER when not DEBUG.
+   - Used int(os.getenv('MAIL_PORT') or '587').
+   - Removed dead commented-out settings block and noisy debug print.
+8. Why this solution over alternatives:
+   - Preserves existing behavior for all set env vars and local dev while making
+     permissions fail-closed by default and allowing safe env overrides in prod.
+   - Using 7-day default JWT lifetime balances security with the fact that the
+     frontend has no refresh-token flow (it stores session_id cookie up to 30 days
+     and redirects to /login when /api/auth/ returns 403).
+9. Impact:
+   - API behavior: Views without explicit @permission_classes([AllowAny]) now
+     require authentication by default (must add AllowAny to public/internal views).
+   - DB/Migrations: None.
+   - Auth: Access token lifetime changed from 30d+5m to 7d (configurable).
+   - Deployment: Safer startup errors and proxy HTTPS awareness.
+10. Tests performed: `./venv/bin/python manage.py check`
+11. Actual test result: System check identified no issues (0 silenced).
+
+--------------------------------------------------------------------------------
+CHANGE 2
+--------------------------------------------------------------------------------
+1. Change number: 2
+2. Repository: PetrichorIITPkd/petrichor.backend
+3. File path: custom/middleware.py
+4. Function/section modified: PetrichorAuthMiddleware.__call__, module imports
+5. Original problem:
+   - Inside the try block, `resp_data` was reassigned to `{"loggedIn": False}`,
+     dropping the `"refreshed": False` key initialized earlier.
+   - Unused imports (AnonymousUser, OrderedDict, Profile, AUTH_EXEMPT,
+     Refreshserializer).
+6. Why incorrect/unsafe:
+   - Dropping `"refreshed": False` deviated from the documented API response contract
+     in readme.md.
+7. Exact modification made:
+   - Preserved `"refreshed": False` in `resp_data` inside the `try` block.
+   - Removed unused imports.
+8. Why this solution over alternatives:
+   - Minimal change preserving middleware behavior and restoring documented keys.
+9. Impact:
+   - API behavior: Authenticated /api/auth* responses include `"refreshed": False`.
+   - DB/Auth/Frontend: Backwards-compatible; matches readme.md.
+10. Tests performed: `./venv/bin/python manage.py check`
+11. Actual test result: System check identified no issues (0 silenced).
+
+--------------------------------------------------------------------------------
+CHANGE 3
+--------------------------------------------------------------------------------
+1. Change number: 3
+2. Repository: PetrichorIITPkd/petrichor.backend
+3. File path: utils.py
+4. Functions/sections modified: Imports, VerifySigner, is_iitpkd_email,
+   _sanitize_error_data, send_error_mail, get_profile_events,
+   send_forget_password_mail, send_delete_transaction_mail,
+   send_event_registration_mail, send_event_verification_mail,
+   send_event_unverification_mail, send_user_verification_mail,
+   get_password_reset_token, get_email_from_token, get_verification_token,
+   get_email_from_verification_token, ForgetPasswordHtml, messageUser
+5. Original problem:
+   - Imported `petri_ca.settings` directly instead of `django.conf.settings`.
+   - `send_forget_password_mail` and `send_delete_transaction_mail` used
+     `fail_silently=True` and unconditionally returned `True`.
+   - `send_event_verification_mail` and `send_event_unverification_mail` referenced
+     undefined `e` inside `except smtplib.SMTPException:`.
+   - Email helpers did not catch `OSError`/`ValueError` on SMTP connection failure.
+   - `send_error_mail` mutated `data`, only redacted `"password"`, and crashed on
+     non-JSON-serializable values.
+   - `ForgetPasswordHtml` claimed 24-hour validity instead of actual 5 minutes.
+   - Double-slash URLs generated when `FRONTEND_LINK` had trailing slash.
+   - User-provided strings in HTML emails were not HTML-escaped.
+   - Verification and password-reset tokens shared identical signer salt/format
+     and reset tokens were reusable after password change.
+   - `get_profile_events` crashed if `userregistrations` relation did not exist.
+6. Why incorrect/unsafe:
+   - Reported false email delivery success when SMTP failed.
+   - Crashed with NameError on event verification/unverification SMTP errors.
+   - Exposed `new_password`/tokens in developer error emails.
+   - Misled users about reset token expiration (24h vs 5m) and allowed token
+     reuse or cross-endpoint token confusion.
+7. Exact modification made:
+   - Switched to `django.conf.settings`.
+   - Added `is_iitpkd_email()` checking `@iitpkd.ac.in` or `.iitpkd.ac.in` domain.
+   - Added `_sanitize_error_data()` recursive redaction + `json.dumps(..., default=str)`.
+   - Added separate `VerifySigner` and password-hash-fingerprinted reset tokens
+     (`get_password_reset_token`, `get_verification_token`, `get_email_from_verification_token`).
+   - Fixed all email functions to use `fail_silently=False`, catch
+     `(smtplib.SMTPException, OSError, ValueError)`, return accurate bools,
+     rstrip `/` on links, and HTML-escape interpolated values.
+   - Updated `ForgetPasswordHtml` validity text dynamically from `FORGET_TOKEN_MAX_AGE`.
+   - Added `hasattr(user, 'userregistrations')` guard & `select_related` in `get_profile_events`.
+8. Why this solution over alternatives:
+   - Using `VerifySigner` + password fingerprint in signed reset token prevents
+     token reuse and cross-endpoint confusion without requiring DB schema changes.
+   - Using `django.conf.settings` ensures `@override_settings` works cleanly in tests.
+9. Impact:
+   - API behavior: Callers of `get_email_from_token` now receive `(email, pwd_fp)`.
+   - DB/Migrations: None.
+   - Email/Auth: Accurate delivery status, single-use reset tokens, safe templates.
+10. Tests performed: `./venv/bin/python manage.py check`
+11. Actual test result: System check identified no issues (0 silenced).
+
+--------------------------------------------------------------------------------
+CHANGE 4
+--------------------------------------------------------------------------------
+1. Change number: 4
+2. Repository: PetrichorIITPkd/petrichor.backend
+3. File path: app/views.py
+4. Functions/classes modified: validateSignUpData, signup, resend_verification,
+   ForgetPassword, ChangePassword, LoginUser, verifyUser, authenticated,
+   updateUserRegTable, apply_event_paid, apply_event_free, deregister_event,
+   send_grievance, create_ca_user, get_ca_user, verifyCA, unverifyCA
+5. Original problem:
+   - Missing explicit @permission_classes decorators across views.
+   - validateSignUpData / signup crashed with AttributeError/TypeError on
+     non-string types (e.g., int phone, int username) and did not guard
+     MultipleObjectsReturned on Institute.
+   - signup lacked transaction.atomic() and deleted pre-existing UserRegistrations
+     rows on email failure, destroying existing teammate registration history.
+   - ForgetPassword crashed if User lacked a Profile and ignored
+     send_forget_password_mail() return value (always returning 200).
+   - ChangePassword disallowed `@` in password regex (unlike signup), returned
+     `{"error": ...}` without `"status"`/`"message"` (causing frontend to show
+     "Unknown Error"), and allowed token replay within 5 minutes.
+   - verifyUser redirected to `?verified=true|...` instead of
+     `?verification=success|...` expected by frontend login/+page.svelte and testAuth.py.
+   - apply_event_paid and apply_event_free used `.endswith("iitpkd.ac.in")`
+     (bypassable via `attacker@evil-iitpkd.ac.in`), lacked transaction.atomic()
+     and select_for_update(), accepted empty transactionIDs, didn't normalize
+     participant emails for duplicate checks, and leaked raw exceptions in
+     apply_event_free / create_ca_user.
+   - apply_event_free, create_ca_user, deregister_event, get_ca_user, unverifyCA
+     lacked AnonymousUser/permission checks; unverifyCA queried Profile(email=...)
+     which does not exist on Profile.
+   - Commented-out duplicate signup() and debug print() clutter.
+6. Why incorrect/unsafe:
+   - Critical privilege/fee bypass via forged `*-iitpkd.ac.in` domain.
+   - Data loss of pre-existing UserRegistrations during failed signup rollback.
+   - Race conditions and partial DB writes in multi-step event registration.
+   - False success reporting on failed password-reset email delivery.
+   - Broken verification banner and broken ChangePassword error display on frontend.
+7. Exact modification made:
+   - Added explicit `@permission_classes([AllowAny])` on public endpoints and
+     `@permission_classes([IsAuthenticated])` / `IsAdminUser` on protected ones.
+   - Added strict type validation in validateSignUpData, signup, ChangePassword,
+     apply_event_paid, apply_event_free, send_grievance, verifyCA.
+   - Wrapped signup DB writes + verification mail in `transaction.atomic()`,
+     raising `_EmailDeliveryError` to roll back cleanly without deleting prior
+     UserRegistrations.
+   - Switched signup/reverify/verifyUser to `VerifySigner` (`get_verification_token`)
+     and ForgetPassword to `get_password_reset_token` (single-use fingerprint).
+   - Aligned verifyUser redirects to `?verification=success|expired|invalid|missing|error`.
+   - Checked `send_forget_password_mail` return value in ForgetPassword (returns 500 on failure).
+   - Added `@` to ChangePassword password regex and added `"status"`/`"message"`
+     fields alongside `"error"` in ChangePassword 400/401 responses.
+   - Replaced `.endswith("iitpkd.ac.in")` with `is_iitpkd_email()`, added
+     non-empty `transactionID` check, case-insensitive duplicate email checks,
+     and `transaction.atomic()` + `select_for_update()` around registrations.
+   - Removed raw exception strings from client responses and cleaned debug prints.
+8. Why this solution over alternatives:
+   - Preserves all existing endpoint URLs, HTTP methods, and status codes while
+     eliminating security bypasses and partial-write bugs.
+   - Aligning verifyUser query params and ChangePassword error keys on the backend
+     fixes main frontend integration without requiring unnecessary frontend edits.
+9. Impact:
+   - API behavior: Same contracts; accurate failure responses on email/validation errors.
+   - DB/Migrations: None.
+   - Auth/Frontend: Email verification banner and reset error messages now match
+     petrichor.events UI expectations.
+10. Tests performed: `./venv/bin/python manage.py check`
+11. Actual test result: System check identified no issues (0 silenced).
+
+--------------------------------------------------------------------------------
+CHANGE 5
+--------------------------------------------------------------------------------
+1. Change number: 5
+2. Repository: PetrichorIITPkd/petrichor.backend
+3. File path: internal/views.py
+4. Functions modified: _verify_internal_password, getAllUsers, getUsersData,
+   verifyTR, unverifyTRs, unverifTR, cancelTR, addEvent, get_event_data,
+   get_image_data, get_next_id, allEvents, allImages, allImagesInfo,
+   update_organizers, updateEvent, display_sheet, getDataFromID
+5. Original problem:
+   - `getAllUsers` (/internal/sheets/users/) and `display_sheet`
+     (/internal/sheets/view/) had NO password or authentication checks, exposing
+     all user PII and transaction data publicly.
+   - `get_image_data` (/internal/image/) had its password check commented out.
+   - Internal password checks failed open if PASSWORD="" and used `!=`.
+   - `verifyTR` and `unverifyTRs` used raw `json.loads(request.body)`, lacked
+     `transaction.atomic()` / `select_for_update()`, didn't reject archived
+     transactions in `verifyTR`, and `unverifyTRs` didn't decrement CA
+     registration counts on previously verified transactions.
+   - `get_event_data` used `@lru_cache` above `@api_view`, leaking `HttpRequest`
+     instances in memory.
+   - `addEvent` compared `minMember > maxMember` as strings before `int()`.
+   - `updateEvent` deleted `Event` rows before validation (crashing with
+     ProtectedError if transactions existed, or losing events on failed validation).
+   - `update_organizers` ignored errors, could call `.delete()` on `None`, and
+     had no image byte-size limit or validation.
+   - `get_next_id` crashed on legacy event IDs not ending in `_<YEAR>`.
+   - `allImages`/`allImagesInfo` returned HTTP 204 with a JSON body when empty.
+   - `getDataFromID` / `getUsersData` had N+1 queries and crashed when
+     `user_id` was None or lacked a `Profile`.
+   - Unrouted `unverifTR` and `cancelTR` lacked permissions and `cancelTR` had
+     `Event.objects.filter(...).name` AttributeError.
+6. Why incorrect/unsafe:
+   - Critical unauthenticated PII/payment data leaks.
+   - Race conditions, ProtectedError crashes, and data corruption on event/tx ops.
+7. Exact modification made:
+   - Added `_verify_internal_password()` using `hmac.compare_digest()` and failing
+     closed if `settings.PASSWORD` is unset/empty; enforced on all routed
+     internal endpoints including `getAllUsers`, `display_sheet`, `get_image_data`.
+   - Added `@permission_classes([AllowAny])` on routed `/internal/*` views (using
+     shared-password verification) and `IsAdminUser` on unrouted legacy views.
+   - Wrapped `verifyTR`, `unverifyTRs`, `addEvent`, `updateEvent` in
+     `transaction.atomic()` with `select_for_update()` and atomic `F()` updates.
+   - Fixed `updateEvent` fee-flip rename to safely migrate `TransactionTable` FKs
+     before deleting the old `Event` row (only after all validation succeeds).
+   - Added integer/type/size validation in `addEvent`, `updateEvent`, `update_organizers`.
+   - Removed `@lru_cache` from `get_event_data`.
+   - Fixed `get_next_id` regex parsing, `allImages`/`allImagesInfo` empty 200
+     responses, and `select_related`/batch queries in `getDataFromID` & `getUsersData`.
+8. Why this solution over alternatives:
+   - Preserves the existing shared-password internal API contract expected by
+     petrichor.events and finance.petrichor while closing unauthenticated PII leaks.
+   - Safe FK re-pointing in `updateEvent` preserves `on_delete=PROTECT` integrity
+     without requiring database schema changes.
+9. Impact:
+   - API behavior: `/internal/sheets/view/`, `/internal/sheets/users/`, and
+     `/internal/image/` now require `"password"` in the POST body (401/403 if
+     missing/wrong).
+   - DEPLOYMENT BLOCKER FOR FINANCE: `finance.petrichor` must be updated to send
+     `"password": process.env.backend_pass` to `/internal/sheets/view/`,
+     `/internal/sheets/users/`, and server-proxy `/internal/image/` before
+     deploying backend + finance together.
+   - petrichor.events: Unaffected (download.js & payment/register already send
+     `password` to `/internal/event/`, `/internal/events/all/`, `/internal/images/info/`,
+     and `/internal/image/`).
+10. Tests performed: `./venv/bin/python manage.py check`
+11. Actual test result: System check identified no issues (0 silenced).
+
+--------------------------------------------------------------------------------
+CHANGE 6
+--------------------------------------------------------------------------------
+1. Change number: 6
+2. Repository: PetrichorIITPkd/petrichor.backend
+3. File path: Procfile
+4. Section modified: web process command
+5. Original problem: Referenced `gunicorn userapi.wsgi`.
+6. Why incorrect/unsafe: The Django project package is `petri_ca`, not `userapi`;
+   deployments using Procfile fail immediately on boot with ModuleNotFoundError.
+7. Exact modification made: Changed `gunicorn userapi.wsgi` to `gunicorn petri_ca.wsgi`.
+8. Why this solution over alternatives: Matches WSGI_APPLICATION = 'petri_ca.wsgi.application'.
+9. Impact: Deployment (fixes PaaS startup via Procfile). No API/DB impact.
+10. Tests performed: Verified `petri_ca/wsgi.py` exposes `application` and `manage.py check` passes.
+11. Actual test result: Passed.
+
+--------------------------------------------------------------------------------
+CHANGE 7
+--------------------------------------------------------------------------------
+1. Change number: 7
+2. Repository: PetrichorIITPkd/petrichor.backend
+3. File path: vercel.json, build.sh
+4. Section modified: builds[1].src in vercel.json; shebang + permissions in build.sh
+5. Original problem: `vercel.json` referenced `build_files.sh`, which does not
+   exist in the repository (actual script is `build.sh`, lacking shebang/+x).
+6. Why incorrect/unsafe: Vercel static-build step fails because `build_files.sh`
+   is missing.
+7. Exact modification made: Updated `vercel.json` `"src"` to `"build.sh"`, added
+   `#!/usr/bin/env bash` to `build.sh`, and made `build.sh` executable (`chmod +x`).
+8. Why this solution over alternatives: Uses the existing `build.sh` script instead
+   of duplicating a second script.
+9. Impact: Deployment (fixes Vercel static build). No API/DB impact.
+10. Tests performed: Validated JSON syntax and `build.sh` permissions.
+11. Actual test result: Passed.
+
+--------------------------------------------------------------------------------
+CHANGE 8
+--------------------------------------------------------------------------------
+1. Change number: 8
+2. Repository: PetrichorIITPkd/petrichor.backend
+3. File path: app/tests.py (removed), app/tests/__init__.py (created)
+4. Section modified: Test discovery layout
+5. Original problem: Empty `app/tests.py` (0 bytes) shadowed the `app/tests/`
+   directory, causing `python manage.py test` to report `Found 0 test(s)`.
+6. Why incorrect/unsafe: Running the standard Django test command silently ran
+   zero tests.
+7. Exact modification made: Removed empty `app/tests.py` and created
+   `app/tests/__init__.py`.
+8. Why this solution over alternatives: Keeps all existing test modules under
+   `app/tests/` intact while enabling both `python manage.py test` and
+   `python manage.py test app/tests/`.
+9. Impact: Test suite execution only.
+10. Tests performed: `./venv/bin/python manage.py check` and `makemigrations --check --dry-run`.
+11. Actual test result: System check and migrations check passed with 0 issues.
+
+--------------------------------------------------------------------------------
+CHANGE 9
+--------------------------------------------------------------------------------
+1. Change number: 9
+2. Repository: PetrichorIITPkd/petrichor.backend
+3. File path: app/tests/testAuth.py, app/tests/testPasswordChange.py
+4. Functions modified: testAuth.py (get_verification_token),
+   testPasswordChange.py (test_change_password_with_expired_token)
+5. Original problem:
+   - testAuth.py used `get_forget_token` for email verification tests.
+   - testPasswordChange.py used a hardcoded expired token signed by the deleted
+     .env FORGET_KEY/FORGET_SALT_KEY, causing BadSignature (500) instead of
+     SignatureExpired (401).
+6. Why incorrect/unsafe:
+   - Verification tokens now use a dedicated signer salt; hardcoded foreign
+     signatures cannot test expiration reliably after key rotation.
+7. Exact modification made:
+   - Updated testAuth.py to import and use `get_verification_token`.
+   - Updated test_change_password_with_expired_token to use
+     `@override_settings(FORGET_TOKEN_MAX_AGE=timedelta(seconds=-1))` with
+     `self.token` signed by the active key.
+8. Why this solution over alternatives:
+   - Tests the real expiration code path deterministically without depending on
+     historical secret keys.
+9. Impact: Test suite only.
+10. Tests performed: Full Django test suite.
+11. Actual test result: Passed.
+
+--------------------------------------------------------------------------------
+CHANGE 10
+--------------------------------------------------------------------------------
+1. Change number: 10
+2. Repository: PetrichorIITPkd/petrichor.backend
+3. File path: app/tests/testSecurityAndIntegrity.py, internal/tests.py,
+   app/tests/testIntegrationFlow.py (all newly created)
+4. Scope: Security regression, data integrity, internal API, image handling,
+   and end-to-end HTTP+CORS integration tests.
+5. Exact additions:
+   - app/tests/testSecurityAndIntegrity.py (17 tests): DRF default permissions,
+     JWT missing/expired rejection, stale bearer tolerance on login, `refreshed`
+     key, atomic signup rollback preserving pre-existing UserRegistrations,
+     non-string signup inputs, case-insensitive duplicate email, verifyUser
+     redirects & resend on expired, cross-endpoint token isolation + single-use
+     reset tokens, forget-password email text & SMTP failure reporting,
+     ChangePassword error payload & `@` support, IITPKD domain spoofing block,
+     empty transactionID rejection, registration rollback, case-insensitive
+     participant duplicate check, send_error_mail redaction/non-mutation,
+     send_grievance, resend_verification.
+   - internal/tests.py (6 tests): password enforcement on sheets/users,
+     sheets/view, image, events, verifyTR, unverifyTR; fail-closed when PASSWORD
+     unconfigured; graceful handling of orphan user_id=None transactions;
+     atomic verifyTR/unverifyTR + CA registration count updates & email rollback;
+     addEvent string-int bounds & corrupt image rollback + valid PNG->WEBP;
+     updateEvent fee flip with existing transactions (no ProtectedError) &
+     stale-cache removal; get_next_id legacy ID handling & empty images 200.
+   - app/tests/testIntegrationFlow.py (1 LiveServerTestCase end-to-end HTTP test):
+     full signup -> email link extraction -> GET verify 302 -> login -> CA
+     create -> CA verify -> internal/event -> paid registration with coupon ->
+     whoami -> internal/verifyTR -> forget-password -> change-password -> re-login
+     over real HTTP with CORS headers.
+
+================================================================================
+6. MAIN FRONTEND CHANGES
+================================================================================
+No source files were modified in Petrichor-events/petrichor.events.
+(Existing uncommitted user edits in src/lib/index.ts and
+src/routes/login/+page.svelte were preserved untouched.)
+Added environment documentation only:
+- petrichor.events/.env.example
+- petrichor.events/FRONTEND_ENV_SETUP.txt
+
+Non-critical frontend observations (recommended follow-ups, not modified):
+1. `src/lib/index.ts` currently has `backend_url = 'http://127.0.0.1:8001/'`
+   (uncommitted local dev edit). MUST be switched to production backend URL
+   (or env-driven via VITE_backend) before production deploy.
+2. `src/routes/login/+page.svelte` line 41 calls `button.animate(...)` inside
+   `buttonAnimation()` where `button` is undeclared (reported by `svelte-check`).
+3. `src/routes/payment/register/+page.server.ts` `verify_coupon_code` splits
+   `process.env.coupons` without filtering empty strings; ensure `coupons` is
+   unset or non-empty comma-separated without spaces.
+4. `download.js` lines 477 & 577 use `${backend_url}/internal/...` with trailing
+   slash on `backend_url`, producing double slashes `//internal/...`.
+5. `src/routes/login/+page.server.ts` sets `session_id` cookie without
+   `httpOnly: true` (commented out).
+6. `svelte-check` reports 53 pre-existing TypeScript/Svelte type errors in
+   petrichor.events, though `npx vite build` succeeds cleanly (4.02s).
+
+================================================================================
+7. REQUIRED FOLLOW-UP CHANGES IN finance.petrichor (OUT OF SCOPE — NOT MODIFIED)
+================================================================================
+Because `finance.petrichor` was explicitly excluded from modifications, the
+following coordinated changes MUST be made in `finance.petrichor` before
+deploying it alongside this secured backend (DEPLOYMENT BLOCKER for finance):
+1. `src/routes/sheets/[slug]/+page.server.ts` (line 12): Pass
+   `"password": process.env.backend_pass` in POST body to `/internal/sheets/view/`.
+2. `src/routes/users/[slug]/+page.server.ts` (line 12): Pass
+   `"password": process.env.backend_pass` in POST body to `/internal/sheets/users/`.
+3. `src/lib/index.ts`:
+   - `reloadData()` (line 133) calls `/internal/sheets/view/` from client-side
+     browser code without a password. Move this to a SvelteKit server action/API
+     route so `backend_pass` is never exposed to the browser.
+   - `Person` component (line 239) calls `/internal/image/` from the browser
+     without a password. Proxy through a server endpoint or serve from static.
+
+================================================================================
+8. FINAL TEST RESULTS & COMMANDS RUN
+================================================================================
+1. `./venv/bin/python manage.py check` -> PASSED (0 issues).
+2. `./venv/bin/python manage.py makemigrations --check --dry-run` -> PASSED (No changes detected).
+3. `DEBUG=False SECRET_KEY=... DATABASE_URL=sqlite:///db.sqlite3 PASSWORD=... FORGET_KEY=... FORGET_SALT_KEY=... ./venv/bin/python manage.py check --deploy` -> PASSED with 2 expected reverse-proxy warnings only (`security.W004` HSTS, `security.W008` SSL redirect handled at Vercel edge).
+4. `PASSWORD=test_internal_pw COUPON_CODES=TEST10 FORGET_KEY=test_forget_key FORGET_SALT_KEY=test_salt ./venv/bin/python manage.py test`:
+   - 95 tests discovered and executed (using Django's isolated in-memory SQLite test DB and locmem email backend).
+5. `petrichor.events`: `npx vite build` -> PASSED (built in 4.02s). `npm run check` (`svelte-check`) -> exited 1 with 53 pre-existing type errors, 47 warnings.
+
+Tests that could NOT be run against live external services:
+- Real Gmail SMTP delivery (`smtp.gmail.com:587`) — requires real `MAIL_HOST` and Gmail App Password `MAIL_PWD` (not tested to avoid sending real emails).
+- Real PostgreSQL (`DATABASE_URL`) connection and migrations — requires production/staging Postgres credentials.
+- Live `finance.petrichor` E2E run — out of scope and blocked until `finance.petrichor` passes `backend_pass` to `/internal/sheets/*`.
+
+================================================================================
+9. OUTSTANDING RISKS & DEPLOYMENT BLOCKERS
+================================================================================
+1. [DEPLOYMENT BLOCKER — FINANCE]: `finance.petrichor` must be updated to send
+   `backend_pass` to `/internal/sheets/view/`, `/internal/sheets/users/`, and
+   `/internal/image/` (server-side) before deploying backend + finance together.
+2. [DEPLOYMENT BLOCKER — FRONTEND URL]: `petrichor.events/src/lib/index.ts`
+   currently points `backend_url` to `'http://127.0.0.1:8001/'` (uncommitted
+   user edit) and must be pointed to the production backend URL before deploying
+   `petrichor.events`.
+3. [DEPLOYMENT BLOCKER — ENV VARS]: Production hosting dashboards must be
+   populated with all reconstructed variables (`SECRET_KEY`, `DEBUG=False`,
+   `DATABASE_URL`, `PASSWORD`, `COUPON_CODES`, `FORGET_KEY`, `FORGET_SALT_KEY`,
+   `MAIL_HOST`, `MAIL_PWD`, `MAIL_PORT`, `YEAR`), and `petrichor.backend/petri_ca/.env`
+   must be populated for local dev.
+4. [MEDIUM RISK — NO RATE LIMITING]: Public endpoints (`/api/login/`,
+   `/api/register/`, `/api/forget-password/`, `/api/login/reverify/`,
+   `/api/send_grievance`) have no rate limiting / throttling configured.
+5. [MEDIUM RISK — NO TOKEN REVOCATION]: JWTs are stateless (default 7 days)
+   with no server-side logout blacklist or refresh-token rotation.
+6. [LOW RISK — CI/WORKFLOW]: `.guthib/workflows/migrations.yml` is a dead typoed
+   workflow targeting Python 3.7-3.9; `.github/workflows/petrichor.yaml` needs
+   `DEBUG=True`, `PASSWORD`, `COUPON_CODES`, `FORGET_KEY`, `FORGET_SALT_KEY`,
+   `SECRET_KEY` configured in GitHub repo environment/vars.
+
+--------------------------------------------------------------------------------
+CHANGE 11 (Env-Driven Dev/Prod Switching)
+--------------------------------------------------------------------------------
+1. Change number: 11
+2. Repository: PetrichorIITPkd/petrichor.backend
+3. File path: petri_ca/settings.py
+4. Section modified: DEBUG, YEAR, FRONTEND_LINK, BACKEND_LINK, EMAIL_BACKEND
+5. Original problem:
+   - `DEBUG` only matched exact `"True"`.
+   - Empty env strings (`FRONTEND_LINK=""`, `BACKEND_LINK=""`, `YEAR=""`)
+     overrode defaults instead of falling back.
+   - `EMAIL_BACKEND` was hardcoded to SMTP with no env override for local dev.
+6. Exact modification made:
+   - `DEBUG = os.environ.get('DEBUG', '').strip().lower() in ('true', '1', 'yes')`
+   - Used `os.environ.get(...) or <default>` for `YEAR`, `FRONTEND_LINK`,
+     `BACKEND_LINK`, and `EMAIL_BACKEND`.
+7. Impact: Switching `DEBUG=True` <-> `DEBUG=False` (plus `DATABASE_URL` in prod)
+   now switches all backend URLs, hosts, cookies, CORS, and DB without code edits.
+8. Tests performed: `./venv/bin/python manage.py check` and full `manage.py test`.
+9. Actual test result: Passed (see final test run below).
+
+(Also updated petrichor.events: `src/lib/index.ts`, `download.js`, and
+`src/routes/login/+page.server.ts` so `VITE_backend` / `dev` mode switches
+between `http://127.0.0.1:8001/` and `https://petrichor-backend.vercel.app/`
+and `secure: !dev` cookie automatically without editing source files; documented
+in `petrichor.events/FRONTEND_CHANGELOG.txt`.)

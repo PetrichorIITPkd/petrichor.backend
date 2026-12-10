@@ -1,1 +1,1 @@
-web: python manage.py migrate && python manage.py collectstatic --no-input && gunicorn userapi.wsgi
+web: python manage.py migrate && python manage.py collectstatic --no-input && gunicorn petri_ca.wsgi
