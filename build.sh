@@ -1,8 +1,10 @@
+#!/usr/bin/env bash
+set -e
 
+python3 -m venv .venv
 
-set -o errexit
-pip install -r requirements.txt
+.venv/bin/python -m pip install --upgrade pip
+.venv/bin/python -m pip install -r requirements.txt
 
-python manage.py collectstatic --no-input
-
-python manage.py migrate
+.venv/bin/python manage.py collectstatic --no-input
+.venv/bin/python manage.py migrate
