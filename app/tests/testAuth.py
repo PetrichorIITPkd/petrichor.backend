@@ -7,7 +7,7 @@ from django.test import Client
 from app.models import Institute, User,Profile,CAProfile,UserRegistrations
 from django.urls import reverse
 
-from utils import get_forget_token
+from utils import get_verification_token
 
 # to run use - py manage.py test app/tests/
 
@@ -245,7 +245,7 @@ class RegisterTest(TestCase):
             Test on a correct data
         '''
         self.test_RegisterGoodData1()
-        token = get_forget_token("alo@fsg.com")
+        token = get_verification_token("alo@fsg.com")
         response  = testClient.get(f'/api/login/verify/{token}/',{
             },content_type="application/json")
         self.assertEqual(response.status_code, 302) # redirect
@@ -269,7 +269,7 @@ class RegisterTest(TestCase):
             Test on a wrong credentials
         '''
         self.test_RegisterGoodData1()
-        token = get_forget_token("alo@fsg.com")
+        token = get_verification_token("alo@fsg.com")
         response  = testClient.get(f'/api/login/verify/{token}/',{
             },content_type="application/json")
         self.assertEqual(response.status_code, 302)
@@ -340,7 +340,7 @@ class AuthTest(TestCase):
             })
 
             # verifying the register
-            token = get_forget_token("alo@fsg.com")
+            token = get_verification_token("alo@fsg.com")
             response  = testClient.get(f'/api/login/verify/{token}/',{
                 },content_type="application/json")
             self.assertEqual(response.status_code, 302)

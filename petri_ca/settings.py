@@ -12,11 +12,10 @@ https://docs.djangoproject.com/en/5.0/ref/settings/
 
 from datetime import timedelta
 from pathlib import Path
+from django.core.exceptions import ImproperlyConfigured
 import dj_database_url
 import os
 
-
-import dj_database_url
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -31,41 +30,68 @@ load_dotenv(os.path.join(BASE_DIR , "petri_ca",".env"))
 SECRET_KEY = os.environ.get("SECRET_KEY")
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = (os.environ.get('DEBUG')) == "True"
-YEAR = (os.environ.get('YEAR', '2026'))
-PASSWORD = (os.environ.get('PASSWORD'))
-COUPON_CODES = (os.environ.get('COUPON_CODES', "")).split(',')
-FRONTEND_LINK = "https://petrichor.events/"
-BACKEND_LINK = "https://petrichor-backend.vercel.app/"
-if DEBUG:
-    FRONTEND_LINK = "http://localhost:5173"
-    BACKEND_LINK = "https://petrichor-backend.vercel.app/"
+DEBUG = os.environ.get('DEBUG', '').strip().lower() in ('true', '1', 'yes')
+YEAR = os.environ.get('YEAR') or '2026'
+PASSWORD = os.environ.get('PASSWORD')
+COUPON_CODES = [c.strip() for c in os.environ.get('COUPON_CODES', '').split(',') if c.strip()]
+FRONTEND_LINK = os.environ.get('FRONTEND_LINK') or (
+    "http://localhost:5173" if DEBUG else "https://petrichor.events/"
+)
+BACKEND_LINK = os.environ.get('BACKEND_LINK') or (
+    "http://127.0.0.1:8001/" if DEBUG else "https://petrichor-backend.vercel.app/"
+)
 CORS_ALLOW_CREDENTIALS = True
-CSRF_COOKIE_SECURE = False
-CSRF_COOKIE_HTTPONLY = False
+CSRF_COOKIE_SECURE = not DEBUG #make it true if we using https
+CSRF_COOKIE_HTTPONLY = not DEBUG
+
+_extra_hosts = [h.strip() for h in os.environ.get("ALLOWED_HOSTS", "").split(",") if h.strip()]
 
 if not DEBUG:
+    SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
     CSRF_TRUSTED_ORIGINS = [
-        'https://petrichor.events', 'https://petrichor-events.vercel.app', 'https://x.petrichor.events',"https://finance-petrichor.vercel.app","https://petrichor-backend.vercel.app",
+        "https://petrichor.events",
+        "https://petrichor-events.vercel.app",
+        "https://x.petrichor.events",
+        "https://finance-petrichor.vercel.app",
     ]
-    ALLOWED_HOSTS = [
-        'https://petrichor.events', 'https://petrichor-events.vercel.app', 'x.petrichor.events',"petrichor-backend.vercel.app", "petri-back.vercel.app","https://finance-petrichor.vercel.app","finance-petrichor.vercel.app"
+
+    ALLOWED_HOSTS = list(dict.fromkeys([
+        "petrichor-backend.vercel.app",
+        *_extra_hosts,
+    ]))
+
+    CORS_ALLOWED_ORIGINS = [
+        "https://petrichor.events",
+        "https://petrichor-events.vercel.app",
+        "https://finance-petrichor.vercel.app",
     ]
-    CORS_ORIGIN_WHITELIST = [
-        'https://petrichor.events', 'https://petrichor-events.vercel.app', 'https://.petrichor.events',"https://finance-petrichor.vercel.app","https://petrichor-backend.vercel.app", 
+
+    CORS_ALLOWED_ORIGIN_REGEXES = [
+        r"^https://([a-z0-9-]+\.)?petrichor\.events$",
     ]
 
 else:
-
-
     CSRF_TRUSTED_ORIGINS = [
-        'http://localhost:5173', 'https://petrichor.events', 'https://petrichor-events.vercel.app', 'https://x.petrichor.events'
+        "http://localhost:5173",
+        "https://petrichor.events",
+        "https://petrichor-events.vercel.app",
+        "https://x.petrichor.events",
     ]
-    ALLOWED_HOSTS = [
-        'localhost','127.0.0.1', '10.32.7.123', 'https://petrichor.events', 'https://petrichor-events.vercel.app', ".vercel.app", 'x.petrichor.events'
+
+    ALLOWED_HOSTS = list(dict.fromkeys([
+        "localhost",
+        "127.0.0.1",
+        *_extra_hosts,
+    ]))
+
+    CORS_ALLOWED_ORIGINS = [
+        "http://localhost:5173",
+        "https://petrichor.events",
+        "https://petrichor-events.vercel.app",
     ]
-    CORS_ORIGIN_WHITELIST = [
-        'http://localhost:5173', 'https://petrichor.events', 'https://petrichor-events.vercel.app', 'https://.petrichor.events'
+
+    CORS_ALLOWED_ORIGIN_REGEXES = [
+        r"^https://([a-z0-9-]+\.)?petrichor\.events$",
     ]
 
 
@@ -125,11 +151,14 @@ REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': [
         'custom.authorizor.PetrichorJWTAuthentication',
     ],
+    'DEFAULT_PERMISSION_CLASSES': [
+        'rest_framework.permissions.IsAuthenticated',
+    ],
 }
 
+_jwt_access_days = int(os.environ.get("JWT_ACCESS_TOKEN_DAYS") or "7")
 SIMPLE_JWT = {
-    # sets the lifetime of the access token generated on login
-    "ACCESS_TOKEN_LIFETIME": timedelta(minutes=5,days=30),
+    "ACCESS_TOKEN_LIFETIME": timedelta(days=_jwt_access_days),
 }
 
 AUTHENTICATION_BACKENDS=[
@@ -142,7 +171,6 @@ WSGI_APPLICATION = 'petri_ca.wsgi.application'
 # Database
 # https://docs.djangoproject.com/en/5.0/ref/settings/#databases
 if DEBUG:
-    print("Using Local Database")
     DATABASES = {
         'default': {
             'ENGINE': 'django.db.backends.sqlite3',
@@ -150,8 +178,11 @@ if DEBUG:
         }
     }
 else:
+    _database_url = os.environ.get("DATABASE_URL")
+    if not _database_url:
+        raise ImproperlyConfigured("DATABASE_URL must be set when DEBUG is False.")
     DATABASES = {
-        "default": dj_database_url.parse(os.environ.get("DATABASE_URL"))
+        "default": dj_database_url.parse(_database_url)
     }
 # Password validation
 # https://docs.djangoproject.com/en/5.0/ref/settings/#auth-password-validators
@@ -176,11 +207,8 @@ AUTH_PASSWORD_VALIDATORS = [
 # https://docs.djangoproject.com/en/5.0/topics/i18n/
 
 LANGUAGE_CODE = 'en-us'
-
-TIME_ZONE = 'UTC'
-
+TIME_ZONE = 'Asia/Kolkata'
 USE_I18N = True
-
 USE_TZ = True
 
 
@@ -197,9 +225,9 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
 
 # settings for sending email
-EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
+EMAIL_BACKEND = os.environ.get('EMAIL_BACKEND') or 'django.core.mail.backends.smtp.EmailBackend'
 EMAIL_USE_TLS = True
 EMAIL_HOST = 'smtp.gmail.com'
 EMAIL_HOST_USER = os.getenv('MAIL_HOST')
 EMAIL_HOST_PASSWORD = os.getenv('MAIL_PWD')
-EMAIL_PORT = os.getenv('MAIL_PORT')
+EMAIL_PORT = int(os.getenv('MAIL_PORT') or '587')
